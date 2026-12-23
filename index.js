@@ -10,14 +10,20 @@ const PORT = process.env.PORT || 3000;
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 const SHEETS_URL = process.env.SHEETS_URL;
-const NUMERO_DUENO = process.env.NUMERO_DUENO || '584121965220@s.whatsapp.net';
+const NUMERO_DUENO = process.env.NUMERO_DUENO || '584120000000@s.whatsapp.net';
 
 let qrActual = '';
 let estadoConexion = 'Iniciando...';
 
 const sesionesChat = {};
+const chatsPausadosPorHumano = {}; // Guarda { 'numero@s.whatsapp.net': timestamp_expiracion }
+const TIEMPO_PAUSA_MS = 30 * 60 * 1000; // 30 minutos de pausa si el dueño escribe
+
 let cacheDatos = null;
 let ultimaActualizacion = 0;
+
+// Función auxiliar para esperar (ms)
+const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // --- SERVIDOR WEB PARA RENDER Y ESCANEO DE QR ---
 app.get('/', async (req, res) => {
@@ -68,7 +74,8 @@ async function iniciarBot() {
             version,
             auth: state,
             logger: pino({ level: 'silent' }),
-            browser: ['Bot Pizzeria Render', 'Chrome', '1.0.0']
+            browser: ['Bot Pizzeria', 'Chrome', '1.0.0'],
+            markOnlineOnConnect: false // Evita aparecer "En línea" 24/7 (reduce sospechas de bot)
         });
 
         sock.ev.on('creds.update', saveCreds);
@@ -91,19 +98,46 @@ async function iniciarBot() {
             } else if (connection === 'open') {
                 qrActual = '';
                 estadoConexion = 'Conectado';
-                console.log('✅ ¡Bot conectado y listo en la nube!');
+                console.log('✅ ¡Bot conectado y protegido en la nube!');
             }
         });
 
-        sock.ev.on('messages.upsert', async ({ messages }) => {
+        sock.ev.on('messages.upsert', async ({ messages, type }) => {
+            // Solo procesar mensajes nuevos en tiempo real (ignorar historial sincronizado)
+            if (type !== 'notify') return;
+
             const msg = messages[0];
-            if (!msg.message || msg.key.fromMe) return;
+            if (!msg.message) return;
 
             const remitente = msg.key.remoteJid;
-            if (remitente.endsWith('@g.us') || remitente === 'status@broadcast') return;
 
+            // 1. FILTRO ESTRICTO DE ORIGEN: Solo chats privados reales
+            if (!remitente || !remitente.endsWith('@s.whatsapp.net')) return;
+            if (remitente === 'status@broadcast') return;
+
+            // 2. DETECCIÓN DE INTERVENCIÓN DEL DUEÑO (fromMe)
+            if (msg.key.fromMe) {
+                // Si el dueño escribió manualmente en este chat, pausamos el bot por 30 min
+                chatsPausadosPorHumano[remitente] = Date.now() + TIEMPO_PAUSA_MS;
+                console.log(`⏸️ Intervención humana detectada en ${remitente}. Bot pausado 30 min.`);
+                return;
+            }
+
+            // Verificar si este chat está actualmente bajo atención humana
+            if (chatsPausadosPorHumano[remitente]) {
+                if (Date.now() < chatsPausadosPorHumano[remitente]) {
+                    return; // Sigue pausado, el bot guarda silencio
+                } else {
+                    delete chatsPausadosPorHumano[remitente]; // Ya pasaron 30 min, reactivar bot
+                }
+            }
+
+            // 3. FILTRO ESTRICTO DE TIPO DE MENSAJE: Ignorar audios, fotos, stickers, videos, etc.
             const textoUsuario = msg.message.conversation || msg.message.extendedTextMessage?.text;
-            if (!textoUsuario) return;
+            if (!textoUsuario || textoUsuario.trim() === '') return;
+
+            // Marcar mensaje como leído de forma natural antes de procesar
+            await sock.readMessages([msg.key]);
 
             const datosNegocio = await obtenerDatosNegocio();
             if (!datosNegocio) {
@@ -159,31 +193,45 @@ FLUJO DE ATENCIÓN:
                     sesionesChat[remitente] = sesionesChat[remitente].slice(-16);
                 }
 
+                // Preparar el texto final que verá el cliente
+                let textoAEnviar = respuestaIA;
+                let esConfirmacion = false;
+                let resumenOrden = '';
+
                 if (respuestaIA.includes('[PEDIDO_CONFIRMADO]')) {
+                    esConfirmacion = true;
                     const partes = respuestaIA.split('[PEDIDO_CONFIRMADO]');
-                    const mensajeCliente = partes[0].trim();
-                    const resumenOrden = partes[1] ? partes[1].trim() : mensajeCliente;
+                    textoAEnviar = partes[0].trim();
+                    resumenOrden = partes[1] ? partes[1].trim() : textoAEnviar;
+                }
 
-                    await sock.sendMessage(remitente, { text: mensajeCliente }, { quoted: msg });
+                // 4. SIMULACIÓN DE ESCRITURA Y RETRASO DINÁMICO ANTIBANEO
+                // Calcula 50ms por carácter (mínimo 2 segundos, máximo 12 segundos)
+                const tiempoEscritura = Math.min(Math.max(textoAEnviar.length * 50, 2000), 12000);
 
+                await sock.sendPresenceUpdate('composing', remitente);
+                await esperar(tiempoEscritura);
+                await sock.sendPresenceUpdate('paused', remitente);
+
+                // Enviar respuesta al cliente
+                await sock.sendMessage(remitente, { text: textoAEnviar }, { quoted: msg });
+
+                // Si hubo pedido confirmado, notificar al dueño (sin activar la pausa humana)
+                if (esConfirmacion) {
                     const telefonoCliente = remitente.split('@')[0];
                     const mensajeDueno = `🚨 *NUEVO PEDIDO / RESERVA* 🚨\n📱 *WhatsApp:* +${telefonoCliente}\n\n${resumenOrden}`;
 
+                    await esperar(1500); // Pequeña pausa extra antes de enviar el segundo mensaje
                     await sock.sendMessage(NUMERO_DUENO, { text: mensajeDueno });
                     delete sesionesChat[remitente];
-                } else {
-                    await sock.sendMessage(remitente, { text: respuestaIA }, { quoted: msg });
                 }
 
-            } catch (error) {
-                console.error('Error con la IA:', error);
-                await sock.sendMessage(remitente, { text: 'Disculpa, tuve un pequeño problema técnico. ¿Podrías repetirme tu mensaje?' });
-            }
-        });
-
-    } catch (error) {
-        console.error('❌ ERROR CRÍTICO AL INICIAR:', error);
-    }
+Usa el código con precaución.
+} catch (error) {
+console.error('Error con la IA:', error);
+await sock.sendPresenceUpdate('paused', remitente);
+await sock.sendMessage(remitente, { text: 'Disculpa, tuve un pequeño problema técnico. ¿Podrías repetirme tu mensaje?' });
 }
-
-iniciarBot();
+});
+} catch (error) {
+console.error('
