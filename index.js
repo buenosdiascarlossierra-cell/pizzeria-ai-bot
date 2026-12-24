@@ -226,7 +226,6 @@ FLUJO DE ATENCIÓN:
                     delete sesionesChat[remitente];
                 }
 
-Usa el código con precaución.
 } catch (error) {
 console.error('Error con la IA:', error);
 await sock.sendPresenceUpdate('paused', remitente);
