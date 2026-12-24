@@ -16,34 +16,35 @@ let qrActual = '';
 let estadoConexion = 'Iniciando...';
 
 const sesionesChat = {};
-const chatsPausadosPorHumano = {}; // Guarda { 'numero@s.whatsapp.net': timestamp_expiracion }
-const TIEMPO_PAUSA_MS = 30 * 60 * 1000; // 30 minutos de pausa si el dueño escribe
+const chatsPausadosPorHumano = {};
+const mensajesEnviadosPorBot = new Set(); // Evita que el bot se pause a sí mismo
+const TIEMPO_PAUSA_MS = 30 * 60 * 1000; // 30 minutos
 
 let cacheDatos = null;
 let ultimaActualizacion = 0;
 
-// Función auxiliar para esperar (ms)
 const esperar = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // --- SERVIDOR WEB PARA RENDER Y ESCANEO DE QR ---
 app.get('/', async (req, res) => {
     if (estadoConexion === 'Conectado') {
-        return res.send('<h1>✅ Bot de la Pizzería Conectado y Activo</h1>');
+        return res.send('<h1>Bot de la Pizzeria Conectado y Activo</h1>');
     }
     if (qrActual) {
         const imagenQR = await QRCode.toDataURL(qrActual);
         return res.send(`
             <div style="text-align:center; font-family:sans-serif; margin-top:50px;">
-                <h2>Escanea el código QR con WhatsApp</h2>
+                <h2>Escanea el codigo QR con WhatsApp</h2>
                 <img src="${imagenQR}" style="width:300px; height:300px;" />
-                <p>Recarga esta página si el QR expira.</p>
+                <p>Recarga esta pagina si el QR expira.</p>
             </div>
         `);
     }
-    res.send(`<h1>⏳ Estado: ${estadoConexion}</h1><p>Recarga en 5 segundos...</p>`);
+    res.send(`<h1>Estado: ${estadoConexion}</h1><p>Recarga en 5 segundos...</p>`);
 });
 
-app.listen(PORT, () => {
+// En Render es recomendable escuchar en '0.0.0.0'
+app.listen(PORT, '0.0.0.0', () => {
     console.log(`Servidor web escuchando en el puerto ${PORT}`);
 });
 
@@ -75,7 +76,7 @@ async function iniciarBot() {
             auth: state,
             logger: pino({ level: 'silent' }),
             browser: ['Bot Pizzeria', 'Chrome', '1.0.0'],
-            markOnlineOnConnect: false // Evita aparecer "En línea" 24/7 (reduce sospechas de bot)
+            markOnlineOnConnect: false
         });
 
         sock.ev.on('creds.update', saveCreds);
@@ -93,23 +94,23 @@ async function iniciarBot() {
                 qrActual = '';
                 estadoConexion = 'Desconectado';
                 const debeReconectar = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
-                console.log('Conexión cerrada. Reconectando:', debeReconectar);
+                console.log('Conexion cerrada. Reconectando:', debeReconectar);
                 if (debeReconectar) iniciarBot();
             } else if (connection === 'open') {
                 qrActual = '';
                 estadoConexion = 'Conectado';
-                console.log('✅ ¡Bot conectado y protegido en la nube!');
+                console.log('Bot conectado y protegido en la nube.');
             }
         });
 
         sock.ev.on('messages.upsert', async ({ messages, type }) => {
-            // Solo procesar mensajes nuevos en tiempo real (ignorar historial sincronizado)
             if (type !== 'notify') return;
 
             const msg = messages[0];
             if (!msg.message) return;
 
             const remitente = msg.key.remoteJid;
+            const idMensaje = msg.key.id;
 
             // 1. FILTRO ESTRICTO DE ORIGEN: Solo chats privados reales
             if (!remitente || !remitente.endsWith('@s.whatsapp.net')) return;
@@ -117,57 +118,62 @@ async function iniciarBot() {
 
             // 2. DETECCIÓN DE INTERVENCIÓN DEL DUEÑO (fromMe)
             if (msg.key.fromMe) {
-                // Si el dueño escribió manualmente en este chat, pausamos el bot por 30 min
+                // Si el mensaje lo envió este mismo bot, lo ignoramos
+                if (mensajesEnviadosPorBot.has(idMensaje)) {
+                    mensajesEnviadosPorBot.delete(idMensaje);
+                    return;
+                }
+                // Si lo escribió el dueño manualmente desde el teléfono, pausamos 30 min
                 chatsPausadosPorHumano[remitente] = Date.now() + TIEMPO_PAUSA_MS;
-                console.log(`⏸️ Intervención humana detectada en ${remitente}. Bot pausado 30 min.`);
+                console.log(`Intervencion humana detectada en ${remitente}. Bot pausado 30 min.`);
                 return;
             }
 
-            // Verificar si este chat está actualmente bajo atención humana
+            // Verificar si este chat está bajo atención humana
             if (chatsPausadosPorHumano[remitente]) {
                 if (Date.now() < chatsPausadosPorHumano[remitente]) {
-                    return; // Sigue pausado, el bot guarda silencio
+                    return;
                 } else {
-                    delete chatsPausadosPorHumano[remitente]; // Ya pasaron 30 min, reactivar bot
+                    delete chatsPausadosPorHumano[remitente];
                 }
             }
 
-            // 3. FILTRO ESTRICTO DE TIPO DE MENSAJE: Ignorar audios, fotos, stickers, videos, etc.
+            // 3. FILTRO ESTRICTO DE TIPO DE MENSAJE: Ignorar audios, fotos, stickers, videos
             const textoUsuario = msg.message.conversation || msg.message.extendedTextMessage?.text;
             if (!textoUsuario || textoUsuario.trim() === '') return;
 
-            // Marcar mensaje como leído de forma natural antes de procesar
             await sock.readMessages([msg.key]);
 
             const datosNegocio = await obtenerDatosNegocio();
             if (!datosNegocio) {
-                await sock.sendMessage(remitente, { text: 'Dame un segundo, estoy actualizando el menú. Escríbeme de nuevo en un momento.' });
+                const enviado = await sock.sendMessage(remitente, { text: 'Dame un segundo, estoy actualizando el menu. Escribeme de nuevo en un momento.' });
+                if (enviado?.key?.id) mensajesEnviadosPorBot.add(enviado.key.id);
                 return;
             }
 
             const tasa = Number(datosNegocio.config.tasa_bcv);
 
             const instruccionSistema = `
-Eres el asistente virtual de "${datosNegocio.config.nombre_negocio}". Eres amable, directo y usas emojis con moderación.
+Eres el asistente virtual de "${datosNegocio.config.nombre_negocio}". Eres amable, directo y usas emojis con moderacion.
 
 DATOS ACTUALIZADOS DEL LOCAL (USA EXCLUSIVAMENTE ESTO):
 ${JSON.stringify(datosNegocio)}
 
 REGLAS DE MONEDA Y PAGO:
-1. Los precios en el menú están en Dólares ($).
-2. SIEMPRE que des el precio de un producto o el total de un pedido, muestra el monto en Dólares ($) Y su equivalente exacto en Bolívares (Bs) multiplicando por la tasa_bcv (${tasa} Bs/$). Ejemplo: "$10.00 (Bs. ${(10 * tasa).toFixed(2)})".
-3. Si el cliente elige pagar por Pago Móvil, dale estos datos exactos:
+1. Los precios en el menu estan en Dolares ($).
+2. SIEMPRE que des el precio de un producto o el total de un pedido, muestra el monto en Dolares ($) Y su equivalente exacto en Bolivares (Bs) multiplicando por la tasa_bcv (${tasa} Bs/$). Ejemplo: "$10.00 (Bs. ${(10 * tasa).toFixed(2)})".
+3. Si el cliente elige pagar por Pago Movil, dale estos datos exactos:
    - Banco: ${datosNegocio.config.banco_pm}
-   - Teléfono: ${datosNegocio.config.telefono_pm}
-   - Cédula/RIF: ${datosNegocio.config.cedula_pm}
+   - Telefono: ${datosNegocio.config.telefono_pm}
+   - Cedula/RIF: ${datosNegocio.config.cedula_pm}
    - Monto exacto en Bs.
 
-FLUJO DE ATENCIÓN:
-1. Responde dudas sobre el menú, precios, horarios o delivery.
-2. Toma el pedido paso a paso: producto, tamaño, modalidad (delivery o retiro en tienda), dirección (si es delivery) y método de pago.
+FLUJO DE ATENCION:
+1. Responde dudas sobre el menu, precios, horarios o delivery.
+2. Toma el pedido paso a paso: producto, tamano, modalidad (delivery o retiro en tienda), direccion (si es delivery) y metodo de pago.
 3. Si desea reservar mesa, pide fecha, hora y cantidad de personas.
-4. REQUISITO OBLIGATORIO ANTES DE CERRAR: Pide al cliente su **Nombre completo** y su **Cédula de Identidad**. No cierres la orden sin ambos datos.
-5. Al confirmar el pedido con nombre y cédula, despídete amablemente y añade al final la etiqueta exacta: [PEDIDO_CONFIRMADO] seguida de la ficha resumen con: Nombre, Cédula, Pedido, Modalidad/Dirección, Método de pago y Total en $ y Bs.
+4. REQUISITO OBLIGATORIO ANTES DE CERRAR: Pide al cliente su **Nombre completo** y su **Cedula de Identidad**. No cierres la orden sin ambos datos.
+5. Al confirmar el pedido con nombre y cedula, despidete amablemente y anade al final la etiqueta exacta: [PEDIDO_CONFIRMADO] seguida de la ficha resumen con: Nombre, Cedula, Pedido, Modalidad/Direccion, Metodo de pago y Total en $ y Bs.
 `;
 
             if (!sesionesChat[remitente]) {
@@ -193,7 +199,6 @@ FLUJO DE ATENCIÓN:
                     sesionesChat[remitente] = sesionesChat[remitente].slice(-16);
                 }
 
-                // Preparar el texto final que verá el cliente
                 let textoAEnviar = respuestaIA;
                 let esConfirmacion = false;
                 let resumenOrden = '';
@@ -206,31 +211,35 @@ FLUJO DE ATENCIÓN:
                 }
 
                 // 4. SIMULACIÓN DE ESCRITURA Y RETRASO DINÁMICO ANTIBANEO
-                // Calcula 50ms por carácter (mínimo 2 segundos, máximo 12 segundos)
                 const tiempoEscritura = Math.min(Math.max(textoAEnviar.length * 50, 2000), 12000);
 
                 await sock.sendPresenceUpdate('composing', remitente);
                 await esperar(tiempoEscritura);
                 await sock.sendPresenceUpdate('paused', remitente);
 
-                // Enviar respuesta al cliente
-                await sock.sendMessage(remitente, { text: textoAEnviar }, { quoted: msg });
+                const msgEnviado = await sock.sendMessage(remitente, { text: textoAEnviar }, { quoted: msg });
+                if (msgEnviado?.key?.id) mensajesEnviadosPorBot.add(msgEnviado.key.id);
 
-                // Si hubo pedido confirmado, notificar al dueño (sin activar la pausa humana)
                 if (esConfirmacion) {
                     const telefonoCliente = remitente.split('@')[0];
-                    const mensajeDueno = `🚨 *NUEVO PEDIDO / RESERVA* 🚨\n📱 *WhatsApp:* +${telefonoCliente}\n\n${resumenOrden}`;
+                    const mensajeDueno = `NUEVO PEDIDO / RESERVA\nWhatsApp: +${telefonoCliente}\n\n${resumenOrden}`;
 
-                    await esperar(1500); // Pequeña pausa extra antes de enviar el segundo mensaje
-                    await sock.sendMessage(NUMERO_DUENO, { text: mensajeDueno });
+                    await esperar(1500);
+                    const msgDueno = await sock.sendMessage(NUMERO_DUENO, { text: mensajeDueno });
+                    if (msgDueno?.key?.id) mensajesEnviadosPorBot.add(msgDueno.key.id);
                     delete sesionesChat[remitente];
                 }
 
-} catch (error) {
-console.error('Error con la IA:', error);
+            } catch (error) {
+                console.error('Error con la IA:', error);
+Usa el código con precaución.
 await sock.sendPresenceUpdate('paused', remitente);
-await sock.sendMessage(remitente, { text: 'Disculpa, tuve un pequeño problema técnico. ¿Podrías repetirme tu mensaje?' });
+const msgError = await sock.sendMessage(remitente, { text: 'Disculpa, tuve un pequeno problema tecnico. Podrias repetirme tu mensaje?' });
+if (msgError?.key?.id) mensajesEnviadosPorBot.add(msgError.key.id);
 }
 });
 } catch (error) {
-console.error('
+console.error('ERROR CRITICO AL INICIAR:', error);
+}
+}
+iniciarBot();
