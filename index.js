@@ -232,7 +232,6 @@ FLUJO DE ATENCION:
 
             } catch (error) {
                 console.error('Error con la IA:', error);
-Usa el código con precaución.
 await sock.sendPresenceUpdate('paused', remitente);
 const msgError = await sock.sendMessage(remitente, { text: 'Disculpa, tuve un pequeno problema tecnico. Podrias repetirme tu mensaje?' });
 if (msgError?.key?.id) mensajesEnviadosPorBot.add(msgError.key.id);
