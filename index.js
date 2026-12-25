@@ -112,24 +112,24 @@ async function iniciarBot() {
             const remitente = msg.key.remoteJid;
             const idMensaje = msg.key.id;
 
-            // 1. FILTRO ESTRICTO DE ORIGEN: Solo chats privados reales
-            if (!remitente || !remitente.endsWith('@s.whatsapp.net')) return;
-            if (remitente === 'status@broadcast') return;
+            // Log para ver en Render exactamente qué entra
+            console.log(`📩 Mensaje recibido de: ${remitente} | fromMe: ${msg.key.fromMe}`);
+
+            // 1. FILTRO CORREGIDO: Acepta chats privados normales (@s.whatsapp.net) y privados con LID (@lid)
+            const esChatPrivado = remitente && (remitente.endsWith('@s.whatsapp.net') || remitente.endsWith('@lid'));
+            if (!esChatPrivado || remitente === 'status@broadcast') return;
 
             // 2. DETECCIÓN DE INTERVENCIÓN DEL DUEÑO (fromMe)
             if (msg.key.fromMe) {
-                // Si el mensaje lo envió este mismo bot, lo ignoramos
                 if (mensajesEnviadosPorBot.has(idMensaje)) {
                     mensajesEnviadosPorBot.delete(idMensaje);
                     return;
                 }
-                // Si lo escribió el dueño manualmente desde el teléfono, pausamos 30 min
                 chatsPausadosPorHumano[remitente] = Date.now() + TIEMPO_PAUSA_MS;
-                console.log(`Intervencion humana detectada en ${remitente}. Bot pausado 30 min.`);
+                console.log(`⏸️ Intervención humana en ${remitente}. Bot pausado 30 min.`);
                 return;
             }
 
-            // Verificar si este chat está bajo atención humana
             if (chatsPausadosPorHumano[remitente]) {
                 if (Date.now() < chatsPausadosPorHumano[remitente]) {
                     return;
@@ -138,9 +138,12 @@ async function iniciarBot() {
                 }
             }
 
-            // 3. FILTRO ESTRICTO DE TIPO DE MENSAJE: Ignorar audios, fotos, stickers, videos
+            // 3. FILTRO DE TEXTO PURO
             const textoUsuario = msg.message.conversation || msg.message.extendedTextMessage?.text;
-            if (!textoUsuario || textoUsuario.trim() === '') return;
+            if (!textoUsuario || textoUsuario.trim() === '') {
+                console.log('⚠️ Mensaje ignorado (no es texto plano).');
+                return;
+            }
 
             await sock.readMessages([msg.key]);
 
@@ -210,7 +213,6 @@ FLUJO DE ATENCION:
                     resumenOrden = partes[1] ? partes[1].trim() : textoAEnviar;
                 }
 
-                // 4. SIMULACIÓN DE ESCRITURA Y RETRASO DINÁMICO ANTIBANEO
                 const tiempoEscritura = Math.min(Math.max(textoAEnviar.length * 50, 2000), 12000);
 
                 await sock.sendPresenceUpdate('composing', remitente);
@@ -232,11 +234,11 @@ FLUJO DE ATENCION:
 
             } catch (error) {
                 console.error('Error con la IA:', error);
-await sock.sendPresenceUpdate('paused', remitente);
-const msgError = await sock.sendMessage(remitente, { text: 'Disculpa, tuve un pequeno problema tecnico. Podrias repetirme tu mensaje?' });
-if (msgError?.key?.id) mensajesEnviadosPorBot.add(msgError.key.id);
-}
-});
+                await sock.sendPresenceUpdate('paused', remitente);
+                const msgError = await sock.sendMessage(remitente, { text: 'Disculpa, tuve un pequeno problema tecnico. Podrias repetirme tu mensaje?' });
+                if (msgError?.key?.id) mensajesEnviadosPorBot.add(msgError.key.id);
+            }
+        });
 } catch (error) {
 console.error('ERROR CRITICO AL INICIAR:', error);
 }
